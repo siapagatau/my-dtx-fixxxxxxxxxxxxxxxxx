@@ -1,0 +1,104 @@
+package com.kendang.realpads
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import java.io.File
+
+private const val BG_PREFS = "realpads_background"
+private const val KEY_OPACITY = "opacity"
+private const val BG_FILENAME = "pad_background.img"
+private const val DEFAULT_OPACITY = 0.35f
+
+// Background gambar buat area pad + opacity-nya. Gambarnya DISALIN ke internal storage
+// (bukan cuma nyimpen content:// URI-nya) karena izin akses ke URI galeri bisa dicabut
+// sewaktu-waktu sama sistem begitu app ditutup/di-restart - kalau cuma nyimpen URI,
+// background bisa gagal muncul lagi padahal user udah milih. Pola persist-nya sama
+// kayak ThemeState buat warna aksen (SharedPreferences + state Compose).
+//
+// Kerja file/decode BITMAP (berat, gak boleh ngeblok UI thread) dipisah TEGAS dari
+// penulisan state Compose (imageBitmap/opacity, harus dari main thread): fungsi yang
+// namanya diawali "load"/"decode" aman dipanggil dari Dispatchers.IO, sedangkan
+// "apply*" HARUS dipanggil di main thread buat nulis ke state.
+object BackgroundState {
+    // null = belum ada background custom (area pad polos kayak biasa)
+    var imageBitmap by mutableStateOf<ImageBitmap?>(null)
+        private set
+    var opacity by mutableStateOf(DEFAULT_OPACITY)
+        private set
+
+    data class Loaded(val image: ImageBitmap?, val opacity: Float)
+
+    private fun file(context: Context) = File(context.filesDir, BG_FILENAME)
+
+    // Baca prefs + decode bitmap dari disk - IO-heavy, panggil dari Dispatchers.IO,
+    // gak nyentuh state Compose sama sekali. Hasilnya baru ditulis ke state lewat
+    // applyLoaded() di main thread.
+    fun loadFromDisk(context: Context): Loaded {
+        val prefs = context.getSharedPreferences(BG_PREFS, Context.MODE_PRIVATE)
+        val op = prefs.getFloat(KEY_OPACITY, DEFAULT_OPACITY)
+        val f = file(context)
+        val img = if (f.exists()) decodeDownsampled(f)?.asImageBitmap() else null
+        return Loaded(img, op)
+    }
+
+    fun applyLoaded(loaded: Loaded) {
+        imageBitmap = loaded.image
+        opacity = loaded.opacity
+    }
+
+    // Foto dari galeri HP modern gampang belasan-puluhan megapixel - didownsample dulu
+    // (target sisi terpanjang ~1600px, masih lebih dari cukup tajam buat background di
+    // belakang pad) biar gak berat di memori/decode dibanding ukuran aslinya.
+    private fun decodeDownsampled(file: File): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            val maxSide = 1600
+            while ((bounds.outWidth / sample) > maxSide || (bounds.outHeight / sample) > maxSide) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        } catch (e: Throwable) {
+            null
+        }
+    }
+
+    // bytes = isi file gambar yang dipilih user (dibaca sebelum dipanggil, lewat
+    // contentResolver.openInputStream). IO-heavy (tulis file + decode) - panggil dari
+    // Dispatchers.IO, hasilnya (ImageBitmap? / null kalau gagal) baru ditulis ke state
+    // lewat applyImage() di main thread.
+    fun decodeAndSave(context: Context, bytes: ByteArray): ImageBitmap? {
+        return try {
+            file(context).writeBytes(bytes)
+            decodeDownsampled(file(context))?.asImageBitmap()
+        } catch (e: Throwable) {
+            null
+        }
+    }
+
+    fun applyImage(image: ImageBitmap) {
+        imageBitmap = image
+    }
+
+    fun clearImage(context: Context) {
+        file(context).delete()
+        imageBitmap = null
+    }
+
+    fun setOpacity(context: Context, value: Float) {
+        opacity = value.coerceIn(0f, 1f)
+        context.getSharedPreferences(BG_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putFloat(KEY_OPACITY, opacity)
+            .apply()
+    }
+}
